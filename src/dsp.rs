@@ -470,6 +470,27 @@ impl Biquad {
     }
 }
 
+/// Fast zero-allocation approximation of the exponential integral E1(v)
+/// using Abramowitz & Stegun 5.1.53 (v <= 1) and 5.1.56 (v > 1).
+#[inline]
+fn exp_integral_e1(v: f32) -> f32 {
+    let x = (v as f64).clamp(1e-6, 30.0);
+    let res = if x <= 1.0 {
+        -x.ln()
+            + (-0.57721566
+                + x * (0.99999193
+                    + x * (-0.24991055
+                        + x * (0.05519968 + x * (-0.00976004 + x * 0.00107857)))))
+    } else {
+        let num =
+            (((x + 8.5733287401) * x + 18.0590169730) * x + 8.6347608925) * x + 0.2677737343;
+        let den =
+            (((x + 9.5733223454) * x + 25.6329561486) * x + 21.0996530827) * x + 3.9584969228;
+        ((-x).exp() / x) * (num / den)
+    };
+    res.max(0.0) as f32
+}
+
 /// Preallocated real-time spectral denoiser (zero allocations in `process_block`).
 pub struct SpectralDenoiser {
     sample_rate: f32,
@@ -500,9 +521,11 @@ pub struct SpectralDenoiser {
     fft_buf_r: Vec<Complex>,
     power_buf: Vec<f32>,
     prev_gain: Vec<f32>,
+    prev_applied_gain: Vec<f32>,
     prev_gamma: Vec<f32>,
     gain_raw: Vec<f32>,
     gain_smooth: Vec<f32>,
+    erb_radius: Vec<usize>,
 
     profile_valid: bool,
     profile_db: Box<[f32; PROFILE_BINS]>, // canonical 2049-bin dB profile
@@ -562,9 +585,11 @@ impl SpectralDenoiser {
             fft_buf_r: vec![Complex::default(); MAX_FFT],
             power_buf: vec![0.0f32; MAX_BINS],
             prev_gain: vec![1.0f32; MAX_BINS],
+            prev_applied_gain: vec![1.0f32; MAX_BINS],
             prev_gamma: vec![1.0f32; MAX_BINS],
             gain_raw: vec![1.0f32; MAX_BINS],
             gain_smooth: vec![1.0f32; MAX_BINS],
+            erb_radius: vec![1usize; MAX_BINS],
             profile_valid: false,
             profile_db: Box::new([MIN_PROFILE_DB; PROFILE_BINS]),
             mapped_noise_pow: vec![0.0f32; MAX_BINS],
@@ -582,6 +607,7 @@ impl SpectralDenoiser {
             self.sample_rate = sr;
             self.hpf_l.set_highpass(80.0, sr);
             self.hpf_r.set_highpass(80.0, sr);
+            self.rebuild_erb_radii();
             self.reset();
         }
     }
@@ -605,8 +631,28 @@ impl SpectralDenoiser {
         self.num_bins = self.fft_size / 2 + 1;
         let sum_w2 = 0.375 * (self.win_size as f32);
         self.inv_sum_w2 = 1.0 / sum_w2.max(1e-12);
+        self.rebuild_erb_radii();
         self.remap_profile();
         self.reset();
+    }
+
+    fn rebuild_erb_radii(&mut self) {
+        let bin_hz = (self.sample_rate / (self.fft_size as f32)).max(1e-3);
+        let max_r = match self.mode {
+            LatencyMode::Low => 12usize,
+            LatencyMode::Balanced => 14usize,
+            LatencyMode::High => 16usize,
+        };
+        for k in 0..self.num_bins {
+            let f = (k as f32) * bin_hz;
+            let erb_hz = 24.7 * (4.37 * (f / 1000.0) + 1.0);
+            let raw_r = (0.28 * erb_hz / bin_hz).round() as usize;
+            self.erb_radius[k] = if f < 500.0 {
+                raw_r.clamp(1, 2)
+            } else {
+                raw_r.clamp(1, max_r)
+            };
+        }
     }
 
     pub fn reset(&mut self) {
@@ -618,6 +664,7 @@ impl SpectralDenoiser {
         self.out_pos = 0;
         self.hop_counter = 0;
         self.prev_gain.fill(1.0);
+        self.prev_applied_gain.fill(1.0);
         self.prev_gamma.fill(1.0);
         self.gain_raw.fill(1.0);
         self.gain_smooth.fill(1.0);
@@ -630,6 +677,7 @@ impl SpectralDenoiser {
         self.profile_db.copy_from_slice(profile_db);
         self.remap_profile();
         self.prev_gain.fill(1.0);
+        self.prev_applied_gain.fill(1.0);
         self.prev_gamma.fill(1.0);
     }
 
@@ -680,8 +728,6 @@ impl SpectralDenoiser {
         let floor_lin = db_to_lin_amp(param_floor_db(params[PARAM_FLOOR]));
         let thresh_pow = db_to_lin_pow(param_threshold_db(params[PARAM_THRESHOLD]));
         let smoothing = params[PARAM_SMOOTHING].clamp(0.0, 1.0);
-        let alpha = 0.65 + 0.31 * smoothing; // 0.65 .. 0.96
-        let beta = 0.5 + 3.0 * reduction;    // 0.50 .. 3.50
 
         let w = self.win_size;
         let h = self.hop_size;
@@ -724,8 +770,7 @@ impl SpectralDenoiser {
                     reduction,
                     floor_lin,
                     thresh_pow,
-                    alpha,
-                    beta,
+                    smoothing,
                 );
             }
         }
@@ -737,8 +782,7 @@ impl SpectralDenoiser {
         reduction: f32,
         floor_lin: f32,
         thresh_pow: f32,
-        alpha: f32,
-        beta: f32,
+        smoothing: f32,
     ) {
         let w = self.win_size;
         let n = self.fft_size;
@@ -797,31 +841,61 @@ impl SpectralDenoiser {
         }
 
         if apply_denoise && reduction > 1e-4 {
-            // Ephraim-Malah decision-directed Wiener gain
+            // 1. Time-anchored Decision-Directed alpha
+            let hop_dt = (self.hop_size as f32) / self.sample_rate;
+            let tau_dd = 0.040 * 4.5f32.powf(smoothing); // 40 ms .. 180 ms (log scale)
+            let alpha = (-hop_dt / tau_dd).exp().clamp(0.85, 0.992);
+
+            // 2. Ephraim-Malah Log-MMSE gain estimate (independent of `reduction`)
             for k in 0..bins {
                 let n_eff = (self.mapped_noise_pow[k] * thresh_pow).max(1e-18);
                 let gamma = (self.power_buf[k] / n_eff).clamp(0.0, 1.0e6);
                 let g_prev = self.prev_gain[k];
-                let xi = alpha * (g_prev * g_prev * self.prev_gamma[k])
-                    + (1.0 - alpha) * (gamma - 1.0).max(0.0);
-                let g_wiener = xi / (xi + beta);
-                self.gain_raw[k] = g_wiener.clamp(floor_lin, 1.0);
+                let xi = (alpha * (g_prev * g_prev * self.prev_gamma[k])
+                    + (1.0 - alpha) * (gamma - 1.0).max(0.0))
+                .max(1e-3);
+                let xi_ratio = xi / (1.0 + xi);
+                // Clamp gamma >= 1.0 inside E1 argument so Log-MMSE stays monotonic on silence
+                let v = (xi_ratio * gamma.max(1.0)).clamp(1e-6, 30.0);
+                let g_mmse = (xi_ratio * (0.5 * exp_integral_e1(v)).exp()).clamp(floor_lin, 1.0);
+                self.gain_raw[k] = g_mmse;
                 self.prev_gamma[k] = gamma;
             }
 
-            // 3-tap frequency smoothing [0.15, 0.70, 0.15] reduces musical noise
-            self.gain_smooth[0] = self.gain_raw[0];
-            self.gain_smooth[bins - 1] = self.gain_raw[bins - 1];
-            for k in 1..(bins - 1) {
-                self.gain_smooth[k] =
-                    0.15 * self.gain_raw[k - 1] + 0.70 * self.gain_raw[k] + 0.15 * self.gain_raw[k + 1];
+            // 3. Psychoacoustic ERB-like triangular frequency smoothing (zero allocations)
+            let freq_mix = 0.25 + 0.75 * smoothing;
+            let one_minus_mix = 1.0 - freq_mix;
+            for k in 0..bins {
+                let r = self.erb_radius[k];
+                let lo = k.saturating_sub(r);
+                let hi = (k + r).min(bins - 1);
+                let mut sum = 0.0f32;
+                let mut wsum = 0.0f32;
+                for j in lo..=hi {
+                    let wt = (r + 1 - k.abs_diff(j)) as f32;
+                    sum += self.gain_raw[j] * wt;
+                    wsum += wt;
+                }
+                let g_erb = sum / wsum.max(1e-12);
+                self.gain_smooth[k] = self.gain_raw[k] * one_minus_mix + g_erb * freq_mix;
             }
 
+            // 4. Single `reduction` application + asymmetric Attack/Release smoothing
+            let tau_attack = 0.006 + 0.006 * smoothing;  // 6 ms .. 12 ms
+            let tau_release = 0.025 + 0.070 * smoothing; // 25 ms .. 95 ms
+            let c_attack = 1.0 - (-hop_dt / tau_attack).exp();
+            let c_release = 1.0 - (-hop_dt / tau_release).exp();
+
             for k in 0..bins {
-                let g_target = self.gain_smooth[k].clamp(floor_lin, 1.0);
-                // Perceptually linear reduction in dB domain: 85% at -36 dB floor gives ~-30.6 dB
-                let g = g_target.powf(reduction).clamp(0.0, 1.0);
-                self.prev_gain[k] = g_target;
+                let g_target = self.gain_smooth[k]
+                    .clamp(floor_lin, 1.0)
+                    .powf(reduction)
+                    .clamp(floor_lin, 1.0);
+                let prev_app = self.prev_applied_gain[k];
+                let coeff = if g_target > prev_app { c_attack } else { c_release };
+                let g = (prev_app + coeff * (g_target - prev_app)).clamp(floor_lin, 1.0);
+                self.prev_applied_gain[k] = g;
+                self.prev_gain[k] = g;
 
                 buf_l[k].re *= g;
                 buf_l[k].im *= g;
@@ -1098,6 +1172,179 @@ mod tests {
         assert!(
             diff_avg < 2.5 && max_bin_diff < 2.5,
             "outlier burst polluted profile: avg_diff={diff_avg:.2} dB, max_bin_diff={max_bin_diff:.2} dB (kept={kept}/{total})"
+        );
+    }
+
+    #[test]
+    fn exp_integral_e1_accuracy() {
+        let refs: &[(f32, f64)] = &[
+            (0.001, 6.33153936),
+            (0.1, 1.82292396),
+            (0.5, 0.55977359),
+            (1.0, 0.21938393),
+            (2.0, 0.04890051),
+            (5.0, 0.00114830),
+            (10.0, 4.15696893e-6),
+            (20.0, 9.83552529e-11),
+        ];
+        for &(x, expected) in refs {
+            let got = exp_integral_e1(x) as f64;
+            let rel_err = (got - expected).abs() / expected;
+            assert!(
+                rel_err < 1e-3,
+                "E1({x}) mismatch: got={got:.8e}, expected={expected:.8e}, rel_err={rel_err:.4e}"
+            );
+        }
+        // Check continuity right across x = 1.0
+        let left = exp_integral_e1(0.9999);
+        let right = exp_integral_e1(1.0001);
+        assert!(
+            (left - right).abs() < 1e-3,
+            "E1 discontinuity at 1.0: left={left}, right={right}"
+        );
+    }
+
+    #[test]
+    fn gain_stability_in_pure_noise_low_mode() {
+        let sr = 48000.0;
+        let mut rng = Lcg(0xCAFEBABE12345678);
+        let gen_noise = |r: &mut Lcg, len: usize| -> Vec<f32> {
+            let mut lp = 0.0f32;
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                let w = r.next_f32() * 0.05;
+                lp = 0.72 * lp + 0.28 * w;
+                out.push(lp * 0.85 + w * 0.15);
+            }
+            out
+        };
+
+        let calib = gen_noise(&mut rng, (sr * 3.0) as usize);
+        let profile = build_profile_from_pcm(&calib, Some(&calib), sr).expect("profile built");
+
+        let mut dsp = SpectralDenoiser::new(sr);
+        dsp.set_profile(true, &profile);
+
+        let mut params = default_params();
+        params[PARAM_LATENCY] = LatencyMode::Low.to_param();
+        params[PARAM_HPF] = 0.0;
+
+        // Warm up on 0.5 s of pure noise
+        let warmup = gen_noise(&mut rng, (sr * 0.5) as usize);
+        let mut out_l = vec![0.0f32; warmup.len()];
+        let mut out_r = vec![0.0f32; warmup.len()];
+        let mut pos = 0;
+        while pos < warmup.len() {
+            let end = (pos + 128).min(warmup.len());
+            dsp.process_block(
+                &warmup[pos..end],
+                &warmup[pos..end],
+                &mut out_l[pos..end],
+                &mut out_r[pos..end],
+                &params,
+                false,
+            );
+            pos = end;
+        }
+
+        // Capture gain matrices across 40 consecutive hops (hop = 128 samples)
+        let n_hops = 40usize;
+        let hop = LatencyMode::Low.hop_size();
+        let bins = dsp.num_bins;
+        let test_noise = gen_noise(&mut rng, n_hops * hop);
+        let mut hop_out_l = vec![0.0f32; hop];
+        let mut hop_out_r = vec![0.0f32; hop];
+        let mut gains_db: Vec<Vec<f32>> = Vec::with_capacity(n_hops);
+
+        for h_idx in 0..n_hops {
+            let start = h_idx * hop;
+            let end = start + hop;
+            dsp.process_block(
+                &test_noise[start..end],
+                &test_noise[start..end],
+                &mut hop_out_l,
+                &mut hop_out_r,
+                &params,
+                false,
+            );
+            let row: Vec<f32> = dsp.prev_applied_gain[..bins]
+                .iter()
+                .map(|&g| 20.0 * g.max(1e-6).log10())
+                .collect();
+            gains_db.push(row);
+        }
+
+        // Frame-to-frame mean absolute dB delta
+        let mut frame_delta_sum = 0.0f64;
+        let mut frame_delta_cnt = 0usize;
+        for h_idx in 1..n_hops {
+            for k in 0..bins {
+                frame_delta_sum += (gains_db[h_idx][k] - gains_db[h_idx - 1][k]).abs() as f64;
+                frame_delta_cnt += 1;
+            }
+        }
+        let mean_frame_delta = (frame_delta_sum / frame_delta_cnt as f64) as f32;
+
+        // Bin-to-bin mean absolute dB delta
+        let mut bin_delta_sum = 0.0f64;
+        let mut bin_delta_cnt = 0usize;
+        for row in &gains_db {
+            for k in 1..bins {
+                bin_delta_sum += (row[k] - row[k - 1]).abs() as f64;
+                bin_delta_cnt += 1;
+            }
+        }
+        let mean_bin_delta = (bin_delta_sum / bin_delta_cnt as f64) as f32;
+
+        // Mean temporal std dev across bins
+        let mut std_sum = 0.0f64;
+        for k in 0..bins {
+            let mean: f64 = gains_db.iter().map(|r| r[k] as f64).sum::<f64>() / n_hops as f64;
+            let var: f64 = gains_db
+                .iter()
+                .map(|r| {
+                    let d = r[k] as f64 - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / n_hops as f64;
+            std_sum += var.sqrt();
+        }
+        let mean_temporal_std = (std_sum / bins as f64) as f32;
+
+        assert!(
+            mean_frame_delta < 0.8,
+            "mean frame-to-frame delta too high: {mean_frame_delta:.3} dB"
+        );
+        assert!(
+            mean_bin_delta < 0.5,
+            "mean bin-to-bin delta too high: {mean_bin_delta:.3} dB"
+        );
+        assert!(
+            mean_temporal_std < 1.5,
+            "mean temporal std too high: {mean_temporal_std:.3} dB"
+        );
+
+        // Verify fast attack on sudden -14 dBFS 2 kHz consonant-band burst (within <= 35 ms)
+        let target_bin = (2000.0 * (dsp.fft_size as f32) / sr).round() as usize;
+        let max_hops_35ms = ((0.035 * sr) / hop as f32).ceil() as usize;
+        let burst_noise = gen_noise(&mut rng, max_hops_35ms * hop);
+        let mut max_gain_2k = 0.0f32;
+        let mut phase = 0usize;
+        for h_idx in 0..max_hops_35ms {
+            let start = h_idx * hop;
+            let mut in_hop = vec![0.0f32; hop];
+            for i in 0..hop {
+                in_hop[i] =
+                    burst_noise[start + i] + 0.20 * (2.0 * PI * 2000.0 * (phase as f32) / sr).sin();
+                phase += 1;
+            }
+            dsp.process_block(&in_hop, &in_hop, &mut hop_out_l, &mut hop_out_r, &params, false);
+            max_gain_2k = max_gain_2k.max(dsp.prev_applied_gain[target_bin]);
+        }
+        assert!(
+            max_gain_2k > 0.70,
+            "attack too slow on 2 kHz burst: max_gain_2k={max_gain_2k:.3} within 35 ms"
         );
     }
 }

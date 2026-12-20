@@ -13,7 +13,7 @@ use crate::state::{HostCallback, SharedState, AUDIO_MASTER_IO_CHANGED};
 // --- VST 2.4 Constants ---
 pub const K_EFFECT_MAGIC: i32 = 0x5673_7450; // 'VstP'
 pub const UNIQUE_ID: i32 = 0x4153_444E; // 'ASDN'
-pub const PLUGIN_VERSION: i32 = 1000;
+pub const PLUGIN_VERSION: i32 = 1001;
 
 pub const EFF_FLAGS_HAS_EDITOR: i32 = 1 << 0;
 pub const EFF_FLAGS_CAN_REPLACING: i32 = 1 << 4;

@@ -18,7 +18,8 @@ Designed as a fast, reliable replacement for ReaFir `Subtract` inside Equalizer 
   - **Early Stop:** click `Stop` anytime during a 5s or 10s capture to build the profile from what was already recorded.
   - **Outlier Rejection:** automatically discards transient spikes (`> 2.2×` median frame energy) such as clicks, coughs, footsteps, or distant voices.
 - **Smooth, Natural Sound:**
-  - Ephraim-Malah decision-directed Wiener estimator with stereo linking and 3-tap frequency smoothing.
+  - Ephraim–Malah **Log-MMSE** estimator with time-anchored Decision-Directed smoothing (`tau_dd = 40–180 ms`), stereo linking, and psychoacoustic ERB-like frequency smoothing (eliminates watery musical noise even at `10.7 ms`).
+  - Asymmetric Attack/Release gain smoothing (`6–12 ms` attack keeps consonants crisp; `25–95 ms` release smooths tails).
   - dB-domain reduction blend (`g.powf(reduction)`) for natural attenuation without dead digital silence.
   - Zero-latency 80 Hz 2nd-order Butterworth high-pass filter before spectral denoising.
   - Exact COLA periodic Hann reconstruction with click-free `Bypass (A/B)`.
@@ -39,7 +40,7 @@ Designed as a fast, reliable replacement for ReaFir `Subtract` inside Equalizer 
 - **Equalizer APO 1.4.2+** (a build with VST2 `ChunkData` / out-of-process host support, e.g. `EqualizerAPO-x64-1.4.2-with-VST3-support`)
 
 ### Step 1 — Download
-Download `LEXA_APO_Spectral_Denoiser_v1.0.0_win64.zip` from the **Releases** page:
+Download `LEXA_APO_Spectral_Denoiser_v1.0.1_win64.zip` from the **Releases** page:
 
 > [Releases — latest](https://github.com/LEXAdesigns/LEXA-APO-Spectral-Denoiser/releases/latest)
 
