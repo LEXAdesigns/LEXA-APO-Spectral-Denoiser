@@ -1,0 +1,17 @@
+[package]
+name = "apo_spectral_denoiser"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "apo_spectral_denoiser"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+legacy-main = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
