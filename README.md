@@ -1,8 +1,37 @@
 # LEXA APO Spectral Denoiser
 
-A lightweight, low-latency **x64 VST2 spectral noise suppressor** built in **pure Rust** (zero external runtime dependencies, ~275 KB DLL) specifically for **Equalizer APO** on Windows.
+[![Latest Release](https://img.shields.io/github/v/release/LEXAdesigns/LEXA-APO-Spectral-Denoiser?color=3B82F6&label=release)](https://github.com/LEXAdesigns/LEXA-APO-Spectral-Denoiser/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22C55E.svg)](LICENSE)
+[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D6.svg)](#download--installation)
+[![Pure Rust](https://img.shields.io/badge/Rust-zero%20dependencies-F59E0B.svg)](#building-from-source)
+[![Low Latency](https://img.shields.io/badge/latency-10.7%20ms-22D3EE.svg)](#controls--latency-modes)
 
-Designed as a fast, reliable replacement for ReaFir `Subtract` inside Equalizer APO — with built-in microphone noise-profile capture that works even when Equalizer APO's Configuration Editor runs offline without a live audio stream.
+A lightweight, low-latency **x64 VST2 spectral noise suppressor** built in **pure Rust** (zero external runtime dependencies, ~285 KB DLL) specifically for **Equalizer APO** on Windows.
+
+Designed as a fast, reliable **ReaFir Subtract alternative** for Equalizer APO microphone noise suppression — removes PC fan hiss, hum, and steady background noise with built-in live microphone profile capture that works even when Equalizer APO's Configuration Editor runs offline without a live audio stream.
+
+![LEXA APO Spectral Denoiser — English UI](docs/screenshot-en.png)
+
+<details>
+<summary>🇺🇦 View Ukrainian UI screenshot</summary>
+
+![LEXA APO Spectral Denoiser — Ukrainian UI](docs/screenshot-ua.png)
+
+</details>
+
+---
+
+## Why LEXA APO Spectral Denoiser vs ReaFir Subtract?
+
+| Feature | **LEXA APO Spectral Denoiser** | ReaFir (`Subtract`) |
+| --- | --- | --- |
+| **Algorithmic Latency (@ 48 kHz)** | **`10.7 ms` / `21.3 ms` / `42.7 ms`** (switchable) | `85.3 ms` default (`4096` FFT) |
+| **Noise Profile Capture in Equalizer APO** | **Built-in live mic capture** (`winmm.dll`, works offline) | Fails in offline `Open panel` (hears silence) |
+| **DSP Algorithm** | **Ephraim–Malah Log-MMSE** + ERB freq smoothing + Attack/Release | Hard spectral subtraction |
+| **Spike / Outlier Rejection** | Automatic (`> 2.2×` median frame energy) + Early `Stop` | None (coughs/clicks poison profile) |
+| **Dual Persistence & Hot Reload** | Equalizer APO `ChunkData` + atomic `profile.bin` mirror | `ChunkData` only |
+| **Binary Size & Dependencies** | **~285 KB**, pure Rust, zero external crates | Closed-source multi-MB binary |
+| **UI & Languages** | Dark native Win32/GDI, **EN / UA** + tooltips on every control | Legacy English-only UI |
 
 ---
 
